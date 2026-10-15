@@ -574,6 +574,44 @@ from the add-on card on **Subscriptions** (route `#/setup`).
   a job still ends at an ordinary invoice to check and print; nothing is sent.
   "Finished" = job status matching `/complete|done|closed|finish/i`, since stages
   are company-defined.
+- **Job profit is derived, never stored** (`jobProfit(job)`, shown by `JobProfitPanel`
+  under Contract & billing on every job, and `JobsProfitCard` in Billing & Reports —
+  both call the same function so they can't disagree). Owners/managers only.
+  - **Brings in:** the contract (accepted quote + approved COs); before a quote is
+    accepted, what's been invoiced; before that, logged work at the company's own
+    rates (machine hours billed + materials billed + billable loads + mobilization).
+    Labour has no billing rate, so it isn't in that last figure.
+  - **Costs:** labour = hours × the person's *pay* rate × (1 + `labourBurdenPct`)
+    (payroll taxes & WCB, asked in Workspace setup stage 2 and Settings → Job
+    costing); fuel (below); materials at the inventory item's `unitCost`, never the
+    sell price; trucking (below); sub & vendor bills. Machine wear, payments and
+    insurance are NOT counted, and the panel says so.
+  - **Anything it can't price goes in `gaps`** and shows as a warning — no pay rate,
+    no material cost, no trip cost, no burn rate, no fuel price. Don't "tidy" those
+    into silent zeros: a margin that's quietly too good is the failure this exists
+    to prevent.
+- **Fuel is opt-in** (`trackFuel` in `companies.settings`). Off by default: no fuel
+  form anywhere and no fuel line on jobs. On: a `fuellogs` row per fill-up (machine,
+  litres, $/L or total, hour meter or odometer) from the machine's page
+  (`EquipmentFuelPanel`), the desktop Daily Log and the field app's Daily Log — all
+  through `FuelFillForm` → `logFuelFill`, the phone's via `fieldQueued`. Fill-ups sit
+  beside the daily log, not in a job row, because a machine gets filled at the tank.
+  - Machine billing rates already include fuel, so fuel is a **cost** line only —
+    never added to an invoice.
+  - Litres on a job = machine hours there × `fuelBurn(eq)`: the machine's typed
+    `fuelLitresPerHour` if set, else measured from fill-ups (litres after the first
+    fill ÷ hour-meter span; needs two with readings).
+  - Price = `fuelPriceOn(date, fuelType)` by `fuelPriceBasis`: litre-weighted average
+    of that calendar month's fill-ups (default), of that Mon–Sun week, or the last
+    fill-up before the work. No fill-ups in the window → nearest fill-up. Diesel is
+    only priced off diesel when both sides know their fuel type.
+  - A fill-up's reading moves the machine's `totalHours` / `currentMileage` forward
+    (never back), so service reminders keep counting.
+- **Truck trips: a load hauled or equipment moved.** Both are `loads` rows; a move is
+  `loadType: "Moving equipment"` with `moved` (what went where), no yards, not
+  billable (`loadRowRecord`, `TripKindToggle` on both daily logs). Each trip costs the
+  job its typed `tripCost` (a hired truck) or the truck's `costPerTrip`. No SQL
+  migration for any of this — new jsonb keys and one new collection.
 - **Records open as full pages, not pop-ups** (`CRUDForm page`, `CRUDPage`). Create,
   edit and view on every CRUDPage section — and the warehouse form — replace the
   list with a page laid out like the quote editor: a sticky bar with Back/Save,
