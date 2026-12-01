@@ -625,6 +625,23 @@ from the add-on card on **Subscriptions** (route `#/setup`).
   open. The phone's fill-out stays a bottom sheet.
 - **Leaflet markers are drawn (`circleMarker`), not `L.marker`** — the vendored
   Leaflet has no pin image wired up, so a default marker renders as broken-image text.
+- **Field time can be billed to a contract, not only a job** (phone only:
+  `openContracts`, `billToFrom` / `billToFields`, `loggedThisShift`). The daily
+  log's picker lists open contracts (📄) above jobs, and the clock-in screen has
+  an optional "Bill this shift to" (job or contract). An entry billed to a
+  contract stores `contractId` + `contractName` and puts the contract's name in
+  `jobName`, so every report that groups by jobName picks it up untouched.
+  Finished/cancelled contracts drop out; a switched-off Contracts section hides
+  them (the lawn-care preset switches Contracts off by default).
+  - **Clocking out bills only the remainder.** If the shift was clocked in to
+    something, clock-out writes one `timeentries` row (source
+    `mobile-clock-bill`) for the paid hours minus whatever that person logged by
+    hand since clocking in. Otherwise a shift clocked to a contract AND logged
+    on the daily log would bill the same hours twice. The lunch sheet says the
+    number before it saves. This source is real billed work, so it counts as
+    "logged" — only the legacy exact `mobile-clock` source is excluded.
+  - The shift record also carries the billTo keys, so payroll can see where a
+    day went. **No SQL migration.**
 - **Price list** (`companies.settings.priceList`, in `BRANDING_KEYS`; Settings →
   Price list = `PriceListCard`; the quote editor's 📋 Price list = `PriceListPicker`).
   The company's own services: group, name, how it's counted (per visit / hour /
