@@ -14312,14 +14312,14 @@ function useNotifyPermission() {
 // days there is no break, and a shift that guesses is worse than one that asks.
 const BREAK_PRESETS = [0, 30, 45, 60];
 
-/* ── Billing field time to a contract, not only a job ──────────────────────
-   Contracts (ongoing agreements: a winter of snow clearing, a maintenance deal)
-   show beside jobs in the phone's daily-log picker and on the clock-in screen.
-   A time entry billed to a contract stores contractId + contractName, and its
-   jobName carries the contract's name so every existing report, filter and CSV
-   that groups by jobName shows it without being touched. Finished or
-   cancelled contracts drop out of the pickers; a section switched off in
-   Workspace setup hides them entirely, same as everywhere else. */
+/* ── Tracking field time against a contract ────────────────────────────────
+   On the phone's daily log the contract is its own pick, under the job, never
+   merged into it: jobName stays the job, and the entry carries contractId +
+   contractName beside it. Only the daily log offers it - clock-in deliberately
+   doesn't, so nothing gets billed to a contract without someone choosing it on
+   a specific piece of logged work (Brady, 2026-12-02: billing a whole shift
+   from the clock invites overbilling by mistake). Finished or cancelled
+   contracts drop out; a switched-off Contracts section hides them entirely. */
 const CONTRACT_DONE_RE = /complete|cancel|closed|done|expired/i;
 function openContracts() {
   if (!moduleEnabled("contracts")) return [];
@@ -14327,21 +14327,7 @@ function openContracts() {
     .sort((a, b) => String(a.clientReference || "").localeCompare(String(b.clientReference || "")) || String(a.contractName).localeCompare(String(b.contractName)));
 }
 const contractLabel = c => (c.clientReference ? c.clientReference + " — " : "") + c.contractName;
-// "What this shift is billed to": { kind: "job"|"contract", id, name } or null.
-const billToValue = b => (b ? (b.kind === "contract" ? "c:" : "j:") + b.id : "");
-function billToFrom(value) {
-  if (!value) return null;
-  const id = value.slice(2);
-  if (value.startsWith("c:")) { const c = getCol("contracts").find(x => x._id === id); return c ? { kind: "contract", id, name: c.contractName } : null; }
-  const j = getCol("jobs").find(x => x._id === id);
-  return j ? { kind: "job", id, name: j.jobTitle || "Job" } : null;
-}
-// The keys a time entry / shift carries for whatever it's billed to.
-const billToFields = b => !b ? {} : b.kind === "contract"
-  ? { jobName: b.name, jobId: "", contractId: b.id, contractName: b.name }
-  : { jobName: b.name, jobId: b.id, contractId: "", contractName: "" };
-
-function MobileLunchSheet({ grossMs, busy, onConfirm, onClose, billNote }) {
+function MobileLunchSheet({ grossMs, busy, onConfirm, onClose }) {
   const [mins, setMins] = useState(0);
   const [custom, setCustom] = useState("");
   const grossMins = Math.max(0, Math.round(grossMs / 60000));
@@ -14380,7 +14366,6 @@ function MobileLunchSheet({ grossMs, busy, onConfirm, onClose, billNote }) {
           {picked > 0 && !tooLong && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 2 }}>{fmtDur(grossMs)} less {Math.min(picked, grossMins)} min lunch</div>}
           {tooLong && <div style={{ fontSize: 12.5, color: "#B45309", marginTop: 4, fontWeight: 700 }}>That's longer than the shift. It'll be capped at {grossMins} min.</div>}
         </div>
-        {billNote && billNote(Math.min(picked, grossMins))}
 
         <button type="button" disabled={busy} onClick={() => onConfirm(Math.min(picked, grossMins))}
           style={{ ...mBtn, background: "#DC2626", color: "#fff", marginTop: 16, opacity: busy ? .7 : 1 }}>
@@ -14509,16 +14494,6 @@ function silentPing(collection, data) {
     .then(({ error }) => { if (error) { store[collection] = (store[collection] || []).filter(r => r._id !== id); notifyData(); } });
 }
 
-// Hours this person logged by hand during an open shift (same day, saved after
-// they clocked in). Used so clocking out doesn't bill those hours a second time.
-function loggedThisShift(active) {
-  if (!active) return 0;
-  const day = dateStr(new Date(active.startISO));
-  return getCol("timeentries").filter(e => e.employeeName === active.employee && e.entryDate === day
-    && !String(e.source || "").startsWith("mobile-clock") && String(e._createdDate || "") >= active.startISO)
-    .reduce((t, e) => t + num(e.hoursWorked), 0);
-}
-
 function MobileTimeClock({ onLogWork }) {
   const { user } = useAuth();
   const { company } = useCompany();
@@ -14528,9 +14503,6 @@ function MobileTimeClock({ onLogWork }) {
   const canLogWork = canAccess("daily-log", user);
 
   const [employee, setEmployee] = useState(user?.name || employeeOptions[0] || "Me");
-  const [billTo, setBillTo] = useState("");
-  const pickJobs = jobsByClient(getCol("jobs").filter(j => !jobIsDone(j)));
-  const pickContracts = openContracts();
   const [active, setActive] = useState(() => { try { return JSON.parse(storage.get(ACTIVE_CLOCK_KEY) || "null"); } catch (e) { return null; } });
   const [nowTs, setNowTs] = useState(Date.now());
   const [busy, setBusy] = useState(false);
@@ -14587,9 +14559,8 @@ function MobileTimeClock({ onLogWork }) {
     // active from any device — separate from the shift record, which is only
     // written on clock-out. Queued rather than a direct db.create: with no
     // signal, this record still has to exist somewhere the next sync can find it.
-    const bt = billToFrom(billTo);
-    const rec = queueClockCreate("activeclocks", { employeeName: employee, startISO: new Date().toISOString(), ...billToFields(bt) });
-    const v = { employee, startISO: rec.startISO, geoIn: null, clockRecordId: rec._id, billTo: bt };
+    const rec = queueClockCreate("activeclocks", { employeeName: employee, startISO: new Date().toISOString() });
+    const v = { employee, startISO: rec.startISO, geoIn: null, clockRecordId: rec._id };
     persist(v);
     const coords = await getGeoCoords();
     if (coords) {
@@ -14627,21 +14598,7 @@ function MobileTimeClock({ onLogWork }) {
       // viewed on Crew Locations after clock-out (only the "currently active"
       // marker goes away — the trail itself is kept).
       clockRecordId: active.clockRecordId || "",
-      ...billToFields(active.billTo),
     });
-    // Clocked in against a job or contract: the paid hours of this shift that
-    // weren't already logged somewhere else on the daily log are billed to it
-    // as one time entry. Subtracting what was logged is what stops the same
-    // hour being billed twice when someone also logs part of the day by hand.
-    if (active.billTo) {
-      const paid = Math.max(0, Math.round((grossHours - brk / 60) * 100) / 100);
-      const rest = Math.round((paid - loggedThisShift(active)) * 100) / 100;
-      if (rest > 0) fieldQueued(() => db.create("timeentries", {
-        employeeName: active.employee, entryDate: dateStr(start), startTime: timeHM(start), endTime: timeHM(end),
-        hoursWorked: rest, workDescription: "", notes: "Clocked in to " + active.billTo.name,
-        ...billToFields(active.billTo), clockRecordId: active.clockRecordId || "", source: "mobile-clock-bill",
-      }));
-    }
     if (active.clockRecordId) queueClockRemove("activeclocks", active.clockRecordId);
     notifyData();
     persist(null);
@@ -14710,24 +14667,12 @@ function MobileTimeClock({ onLogWork }) {
         </div>
       )}
 
-      {!active && (pickJobs.length > 0 || pickContracts.length > 0) && (
-        <div style={{ marginBottom: 12 }}>
-          <label style={{ fontSize: 12, color: C.textMuted, fontWeight: 600 }}>Bill this shift to</label>
-          <select value={billTo} onChange={e => setBillTo(e.target.value)} style={{ ...mInput, marginTop: 4 }}>
-            <option value="">Nothing yet — I'll log it on the daily log</option>
-            {pickContracts.length > 0 && <optgroup label={relabel("Contracts")}>{pickContracts.map(c => <option key={c._id} value={"c:" + c._id}>📄 {contractLabel(c)}</option>)}</optgroup>}
-            {pickJobs.length > 0 && <optgroup label={relabel("Jobs")}>{pickJobs.map(j => <option key={j._id} value={"j:" + j._id}>{jobLabel(j)}</option>)}</optgroup>}
-          </select>
-        </div>
-      )}
-
       <div style={{ ...mCard, textAlign: "center", padding: "26px 16px", background: active ? "#0F172A" : C.surface, color: active ? "#fff" : C.text, border: active ? "none" : mCard.border }}>
         {active ? (
           <>
             <div style={{ fontSize: 11, letterSpacing: 1.5, textTransform: "uppercase", opacity: .55 }}>● On the clock</div>
             <div style={{ fontSize: 46, fontWeight: 900, fontVariantNumeric: "tabular-nums", margin: "6px 0 2px" }}>{fmtDur(runningMs)}</div>
             <div style={{ fontSize: 12, opacity: .55, marginTop: 3 }}>Since {timeHM(new Date(active.startISO))}{active.geoIn ? " · 📍 location saved" : ""}</div>
-            {active.billTo && <div style={{ fontSize: 13, fontWeight: 700, marginTop: 8, opacity: .9 }}>{active.billTo.kind === "contract" ? "📄 " : "🏗️ "}Billing to {active.billTo.name}</div>}
             <button type="button" disabled={busy} onClick={() => setAskLunch(true)} style={{ ...mBtn, background: "#DC2626", color: "#fff", marginTop: 20, opacity: busy ? .7 : 1 }}>{busy ? "Saving…" : "■  Clock Out"}</button>
           </>
         ) : (
@@ -14760,8 +14705,8 @@ function MobileTimeClock({ onLogWork }) {
           {myWork.map(e => (
             <div key={e._id} style={{ ...mCard, display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8, padding: 14 }}>
               <div style={{ minWidth: 0 }}>
-                <div style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{e.contractId ? "📄 " : ""}{e.jobName || "No job"}</div>
-                <div style={{ fontSize: 12, color: C.textMuted }}>{e.startTime || "?"}–{e.endTime || "?"}</div>
+                <div style={{ fontWeight: 700, fontSize: 14, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{e.jobName || "No job"}</div>
+                <div style={{ fontSize: 12, color: C.textMuted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{e.startTime || "?"}–{e.endTime || "?"}{e.contractName ? " · 📄 " + e.contractName : ""}</div>
               </div>
               <div style={{ fontWeight: 800, color: C.accent, whiteSpace: "nowrap", marginLeft: 10 }}>{hmm(num(e.hoursWorked))}</div>
             </div>
@@ -14778,19 +14723,7 @@ function MobileTimeClock({ onLogWork }) {
       {canManage && <MobileTeamEfficiency />}
 
       {askLunch && active && (
-        <MobileLunchSheet grossMs={runningMs} busy={busy} onConfirm={clockOut} onClose={() => setAskLunch(false)}
-          billNote={!active.billTo ? null : brkMin => {
-            const paid = Math.max(0, runningMs / 3600000 - brkMin / 60);
-            const already = loggedThisShift(active);
-            const rest = Math.max(0, paid - already);
-            return (
-              <div style={{ marginTop: 10, padding: "10px 14px", borderRadius: 12, background: "#EFF6FF", border: "1px solid #BFDBFE", fontSize: 13, color: "#1E40AF", lineHeight: 1.5 }}>
-                {rest > 0
-                  ? <span><b>{hmm(rest)}</b> will be billed to <b>{active.billTo.name}</b>{already > 0 ? <span> (the {hmm(already)} you already logged today stays where you logged it)</span> : ""}.</span>
-                  : <span>You've already logged all of this shift on the daily log, so nothing extra is billed to <b>{active.billTo.name}</b>.</span>}
-              </div>
-            );
-          }} />
+        <MobileLunchSheet grossMs={runningMs} busy={busy} onConfirm={clockOut} onClose={() => setAskLunch(false)} />
       )}
     </div>
   );
@@ -14859,13 +14792,6 @@ function MobileDailyLog() {
   const [draft, setDraft] = useState(() => {
     let d0 = { ...emptyDraft };
     try { const d = JSON.parse(storage.get(DL_DRAFT_KEY) || "null"); if (d && typeof d === "object") d0 = { ...emptyDraft, ...d }; } catch (e) {}
-    // Clocked in against a job or contract and nothing picked yet: start there.
-    if (!d0.job) {
-      try {
-        const a = JSON.parse(storage.get(ACTIVE_CLOCK_KEY) || "null");
-        if (a && a.billTo) d0 = { ...d0, job: a.billTo.name, jobId: a.billTo.kind === "job" ? a.billTo.id : "", contractId: a.billTo.kind === "contract" ? a.billTo.id : "" };
-      } catch (e) {}
-    }
     return d0;
   });
   const [msg, setMsg] = useState("");
@@ -14878,15 +14804,22 @@ function MobileDailyLog() {
   useEffect(() => { storage.set(DL_DRAFT_KEY, JSON.stringify(draft)); }, [draft]);
   const set = (k, v) => setDraft(d => ({ ...d, [k]: v }));
   const contracts = openContracts();
-  const pickJob = value => {
-    if (value.startsWith("c:")) {
-      const c = getCol("contracts").find(x => x._id === value.slice(2));
-      setDraft(d => ({ ...d, job: c ? c.contractName : "", jobId: "", contractId: c ? c._id : "", siteId: "", siteName: "", siteClient: "" }));
-      return;
-    }
-    const j = jobs.find(x => x.jobTitle === value);
-    setDraft(d => ({ ...d, job: value, jobId: j ? j._id : "", contractId: "", siteId: "", siteName: "", siteClient: "" }));
+  // Changing the job keeps the contract pick only if it still belongs with the
+  // new job's customer - a contract left over from another customer is exactly
+  // the kind of slip that bills the wrong people.
+  const pickJob = title => {
+    const j = jobs.find(x => x.jobTitle === title);
+    setDraft(d => {
+      const c = d.contractId ? contracts.find(x => x._id === d.contractId) : null;
+      const keep = c && (!j || !j.clientName || sameName(c.clientReference, j.clientName));
+      return { ...d, job: title, jobId: j ? j._id : "", contractId: keep ? d.contractId : "", siteId: "", siteName: "", siteClient: "" };
+    });
   };
+  const pickContract = id => set("contractId", id);
+  const draftContract = draft.contractId ? contracts.find(c => c._id === draft.contractId) : null;
+  const jobForContracts = draft.jobId ? jobs.find(j => j._id === draft.jobId) : null;
+  const contractsForJob = jobForContracts && jobForContracts.clientName ? contracts.filter(c => sameName(c.clientReference, jobForContracts.clientName)) : [];
+  const otherContracts = contracts.filter(c => contractsForJob.indexOf(c) < 0);
 
   const hrs = hoursBetween(draft.start, draft.end);
   const materialsTotal = draft.materialRows.reduce((t, r) => t + num(r.qty) * num(r.price), 0);
@@ -14940,14 +14873,14 @@ function MobileDailyLog() {
     const validLoads = draft.hauling ? draft.loads.filter(r => r.truck && (r.yards || r.ticketNumber)) : [];
     const validEquip = draft.equipmentUse ? draft.equipRows.filter(r => r.equipment && num(r.hours) > 0) : [];
     const validMaterials = draft.materialsUse ? draft.materialRows.filter(r => String(r.item || "").trim() && num(r.qty) > 0) : [];
-    if (!draft.job && !draft.work.trim() && !draft.maintenance && validLoads.length === 0 && validEquip.length === 0 && validMaterials.length === 0) { setMsg("Pick a job or describe the work first."); return; }
+    if (!draft.job && !draftContract && !draft.work.trim() && !draft.maintenance && validLoads.length === 0 && validEquip.length === 0 && validMaterials.length === 0) { setMsg("Pick a job or describe the work first."); return; }
     // Everything below goes through the offline queue (fieldQueued), so a log
     // saved with no signal sits on this phone and syncs itself later instead of
     // being rolled back with a "couldn't save" alert.
     const offline = navigator.onLine === false;
     fieldQueued(() => {
     db.create("timeentries", {
-      employeeName: employee, jobName: draft.job, jobId: draft.jobId, contractId: draft.contractId || "", contractName: draft.contractId ? draft.job : "", taskName: draft.task, entryDate: today(),
+      employeeName: employee, jobName: draft.job, jobId: draft.jobId, contractId: draftContract ? draftContract._id : "", contractName: draftContract ? draftContract.contractName : "", taskName: draft.task, entryDate: today(),
       startTime: draft.start, endTime: draft.end, hoursWorked: hrs,
       workDescription: draft.work, notes: draft.notes,
       equipmentUsed: draft.maintenance ? draft.maintUnit : "", mileageDriven: draft.maintenance ? num(draft.maintMileage) : 0,
@@ -14969,19 +14902,19 @@ function MobileDailyLog() {
     // One record per load — keeps yards/ticket numbers billable and exportable individually.
     validLoads.forEach(r => {
       db.create("loads", {
-        employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draft.contractId || "",
+        employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draftContract ? draftContract._id : "", contractName: draftContract ? draftContract.contractName : "",
         truck: r.truck, yards: num(r.yards), ticketNumber: r.ticketNumber,
         source: "mobile-log",
       });
     });
     // Bills each piece of equipment at its rate and rolls the hours onto its total.
     validEquip.forEach(r => {
-      logEquipmentUsage({ equipmentName: r.equipment, hours: r.hours, employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draft.contractId || "", source: "mobile-log" });
+      logEquipmentUsage({ equipmentName: r.equipment, hours: r.hours, employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draftContract ? draftContract._id : "", contractName: draftContract ? draftContract.contractName : "", source: "mobile-log" });
     });
     // Parts fitted today: one billable line each, and stock off for the ones the
     // shop actually stocks (see logMaterialUse).
     validMaterials.forEach(r => {
-      logMaterialUse({ materialName: r.item, quantity: r.qty, unit: r.unit, unitPrice: r.price, employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draft.contractId || "", source: "mobile-log" });
+      logMaterialUse({ materialName: r.item, quantity: r.qty, unit: r.unit, unitPrice: r.price, employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draftContract ? draftContract._id : "", contractName: draftContract ? draftContract.contractName : "", source: "mobile-log" });
     });
     });
     notifyData();
@@ -15039,14 +14972,26 @@ function MobileDailyLog() {
           {(draft.job || draft.work || draft.start || draft.notes || draft.maintenance || draft.hauling || draft.equipmentUse) && <button type="button" onClick={clearDraft} style={{ background: "none", border: "none", color: C.textMuted, fontSize: 12, cursor: "pointer" }}>Clear</button>}
         </div>
         <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 6 }}>{new Date().toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" })}</div>
-        <label style={mLbl}>{contracts.length ? relabel("Job or contract") : relabel("Job")}</label>
-        <select value={draft.contractId ? "c:" + draft.contractId : draft.job} onChange={e => pickJob(e.target.value)} style={mInput}>
+        <label style={mLbl}>Job</label>
+        <select value={draft.job} onChange={e => pickJob(e.target.value)} style={mInput}>
           <option value="">No specific job</option>
-          {contracts.length > 0 && <optgroup label={relabel("Contracts")}>{contracts.map(c => <option key={c._id} value={"c:" + c._id}>📄 {contractLabel(c)}</option>)}</optgroup>}
-          {contracts.length > 0
-            ? <optgroup label={relabel("Jobs")}>{jobsByClient(jobs).map(j => <option key={j._id} value={j.jobTitle}>{jobLabel(j)}</option>)}</optgroup>
-            : jobsByClient(jobs).map(j => <option key={j._id} value={j.jobTitle}>{jobLabel(j)}</option>)}
+          {jobsByClient(jobs).map(j => <option key={j._id} value={j.jobTitle}>{jobLabel(j)}</option>)}
         </select>
+        {contracts.length > 0 && (
+          <div>
+            <label style={mLbl}>📄 Contract <span style={{ fontWeight: 500, color: C.textMuted }}>(optional)</span></label>
+            <select value={draftContract ? draftContract._id : ""} onChange={e => pickContract(e.target.value)} style={mInput}>
+              <option value="">No contract</option>
+              {contractsForJob.length > 0 && <optgroup label={"For " + jobForContracts.clientName}>{contractsForJob.map(c => <option key={c._id} value={c._id}>{c.contractName}</option>)}</optgroup>}
+              {otherContracts.length > 0 && (contractsForJob.length > 0
+                ? <optgroup label="Other contracts">{otherContracts.map(c => <option key={c._id} value={c._id}>{contractLabel(c)}</option>)}</optgroup>
+                : otherContracts.map(c => <option key={c._id} value={c._id}>{contractLabel(c)}</option>))}
+            </select>
+            {draftContract && jobForContracts && jobForContracts.clientName && !sameName(draftContract.clientReference, jobForContracts.clientName) && (
+              <div style={{ fontSize: 12, color: "#B45309", fontWeight: 600, marginTop: 4 }}>This contract is for {draftContract.clientReference || "another customer"}, not {jobForContracts.clientName}. Check it's the right one.</div>
+            )}
+          </div>
+        )}
         {draft.siteId && <div style={{ fontSize: 12, color: C.secondary, fontWeight: 700, marginTop: 4 }}>🧭 Site: {draft.siteName}{draft.siteClient ? " — " + draft.siteClient : ""}</div>}
         <button type="button" onClick={findNearbySites} disabled={siteSearching} style={{ ...mBtn, background: C.surfaceAlt, color: C.text, border: "1px solid " + C.border, marginTop: 8, padding: "10px", fontSize: 13 }}>
           {siteSearching ? "Finding nearby sites…" : "🧭 Find nearby site"}
