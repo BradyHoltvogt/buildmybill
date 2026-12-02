@@ -7671,6 +7671,7 @@ function PriceListCard() {
 
 // The quote editor's picker: tick services, put in how many, add them as lines.
 function PriceListPicker({ list, isOwner, onAdd, onClose, measures = [] }) {
+  const [editingPrices, setEditingPrices] = useState(false);
   const [q, setQ] = useState("");
   const [pick, setPick] = useState({}); // id -> qty (string)
   const [measureKey, setMeasureKey] = useState(() => (measures[0] && measures[0].rank > 0 ? measures[0].key : ""));
@@ -7703,10 +7704,22 @@ function PriceListPicker({ list, isOwner, onAdd, onClose, measures = [] }) {
     if (lines.length) onAdd(lines);
   };
   return (
-    <Modal title="Price list" onClose={onClose} width={640}>
+    <Modal title="Price list" onClose={onClose} width={editingPrices ? 900 : 640}>
+      {editingPrices ? (
+        <div>
+          <PriceListCard />
+          <button type="button" onClick={() => setEditingPrices(false)} style={{ ...btnOutline, width: "100%", marginTop: 12 }}>← Done, back to picking</button>
+        </div>
+      ) : (
+      <div>
+      {isOwner && (
+        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: -8, marginBottom: 10 }}>
+          <button type="button" onClick={() => setEditingPrices(true)} style={{ ...btnOutline, fontSize: 12, padding: "5px 12px" }}>✏️ Edit services &amp; prices</button>
+        </div>
+      )}
       {!list.length ? (
         <div style={{ fontSize: 13.5, color: C.textMuted, lineHeight: 1.6 }}>
-          No price list yet. {isOwner ? <span>Set one up on <strong>Settings → Price list</strong>: start from a list for your kind of work, put your prices in, and save.</span> : "Ask the owner to set one up on Settings → Price list."}
+          No price list yet. {isOwner ? <span>Tap <strong>✏️ Edit services &amp; prices</strong> above: start from a list for your kind of work, put your prices in, and save.</span> : "Ask the owner or a manager to set one up."}
         </div>
       ) : (
         <div>
@@ -7738,7 +7751,7 @@ function PriceListPicker({ list, isOwner, onAdd, onClose, measures = [] }) {
                       <input type="checkbox" checked={on} disabled={!priced} onChange={() => toggle(it)} style={{ accentColor: C.green, width: 16, height: 16 }} />
                       <div style={{ flex: 1, minWidth: 0 }}>
                         <div style={{ fontWeight: 600, fontSize: 13.5 }}>{it.name}</div>
-                        <div style={{ fontSize: 12, color: priced ? C.textMuted : "#B45309" }}>{priced ? "$" + Number(it.rate).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + " " + (it.unit || "") : "no price set" + (isOwner ? ", add one on Settings → Price list" : "")}</div>
+                        <div style={{ fontSize: 12, color: priced ? C.textMuted : "#B45309" }}>{priced ? "$" + Number(it.rate).toLocaleString("en-CA", { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + " " + (it.unit || "") : "no price set" + (isOwner ? ", tap Edit services & prices" : "")}</div>
                       </div>
                       {on && <input type="number" min="0" step="any" value={pick[it.id]} onChange={e => setPick(p => ({ ...p, [it.id]: e.target.value }))} aria-label={"How many: " + it.name} style={{ ...inputCls, width: 80, textAlign: "right" }} />}
                     </div>
@@ -7755,6 +7768,8 @@ function PriceListPicker({ list, isOwner, onAdd, onClose, measures = [] }) {
             </button>
           </div>
         </div>
+      )}
+      </div>
       )}
     </Modal>
   );
@@ -7950,7 +7965,7 @@ function QuoteEditor({ docId, onClose, startPreview }) {
             </div>
           )}
         </div>
-        {plOpen && <PriceListPicker list={priceListOf(company)} measures={sqftSources(doc)} isOwner={!!(user && user.isOwner)} onAdd={lines => { addLines(lines); setPlOpen(false); }} onClose={() => setPlOpen(false)} />}
+        {plOpen && <PriceListPicker list={priceListOf(company)} measures={sqftSources(doc)} isOwner={!!(user && (user.isOwner || user.role === "Manager"))} onAdd={lines => { addLines(lines); setPlOpen(false); }} onClose={() => setPlOpen(false)} />}
         {calcOpen && qcCfg && <QuoteCalculator cfg={qcCfg} startAddress={doc.to && doc.to.address} onAdd={addCalcLines} onClose={() => setCalcOpen(false)} />}
 
         <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 20 }}>
@@ -8016,6 +8031,12 @@ function QuoteEditor({ docId, onClose, startPreview }) {
 
 function QuotesPage({ startNew }) {
   const { navigate, params } = useRouter();
+  const { user } = useAuth();
+  const { company } = useCompany();
+  // Prices are set by whoever sets prices: owners and managers. Same cards as
+  // Settings, so there is still one price list, just two doors into it.
+  const canEditPrices = !!(user && (user.isOwner || user.role === "Manager"));
+  const [pricing, setPricing] = useState(false);
   const [quotes, setQuotes] = useState(() => db.getAll("quotes").items);
   // params.openId lets Quick Command drop you straight into one document.
   const [editing, setEditing] = useState(startNew ? "new" : (params.openId || null));
@@ -8025,6 +8046,14 @@ function QuotesPage({ startNew }) {
   const del = async q => { if (await confirmDialog("Delete " + (q.quoteId || "this quote") + "? This can't be undone.")) { db.remove("quotes", q._id); reload(); } };
 
   if (editing !== null) return <QuoteEditor docId={editing === "new" ? null : editing} startPreview={!!params.preview && editing === params.openId} onClose={close} />;
+  if (pricing) return (
+    <div>
+      <PageHeader title="Price list" subtitle="Your services and prices. Quotes and invoices fill their lines from here."
+        action={<button type="button" onClick={() => setPricing(false)} style={btnOutline}>← Back to quotes</button>} />
+      <PriceListCard />
+      {company && company.quoteCalc && <div style={{ marginTop: 20 }}><QuoteCalcCard /></div>}
+    </div>
+  );
 
   const outstanding = quotes
     .filter(q => q.status === "Invoice" || q.status === "Quote")
@@ -8036,7 +8065,10 @@ function QuotesPage({ startNew }) {
       <PageHeader
         title="Quotes & Invoices"
         subtitle="Create and manage quotes and invoices for your clients"
-        action={<button type="button" onClick={() => setEditing("new")} style={btnSecondary}>+ New Quote</button>}
+        action={<div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          {canEditPrices && <button type="button" onClick={() => setPricing(true)} style={btnOutline}>📋 Price list</button>}
+          <button type="button" onClick={() => setEditing("new")} style={btnSecondary}>+ New Quote</button>
+        </div>}
       />
       {quotes.length === 0
         ? <EmptyState icon="📄" title="No quotes yet" subtitle="Create your first quote to get started." action={<button type="button" onClick={() => setEditing("new")} style={btnSecondary}>Create Quote</button>} />

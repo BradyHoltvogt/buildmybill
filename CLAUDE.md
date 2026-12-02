@@ -649,6 +649,12 @@ from the add-on card on **Subscriptions** (route `#/setup`).
   price and can't be added to a quote until the company sets one. Don't add
   "typical" prices to the starters: a guessed rate on a customer's quote is
   worse than a blank. **No SQL migration.**
+  - **Three doors, one list.** Owners and managers can edit it from Settings →
+    Price list, from the 📋 Price list button on the Quotes & Invoices page
+    (which also shows the 🧮 calculator's price card when one is loaded), and
+    from ✏️ Edit services & prices inside a quote's picker. All three render the
+    same `PriceListCard` and save to the same `companies.settings.priceList` —
+    never give one of them its own copy.
 - **Square footage** (`squareFeet` on jobs, contracts and Local Sites; `sqftOf`,
   `sqftSources`, `isSqftUnit`). A price-list service counted "per sq ft" (or
   "per sq ft per season") fills its quantity from a record's square footage in
