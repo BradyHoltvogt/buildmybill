@@ -495,7 +495,7 @@ const COLLECTIONS = [
   "warehouses", "managerlogs", "doctemplates", "job_media", "shifts", "job_docs", "quote_docs",
   "sites", "loads", "activeclocks", "locationpings", "equipmentlogs", "shiftrequests",
   "inventorylogs", "zones", "formtemplates", "formsubmissions", "certifications",
-  "materiallogs", "auditlog", "payables", "changeorders", "record_docs",
+  "materiallogs", "auditlog", "payables", "changeorders", "record_docs", "fuellogs",
 ];
 
 /* ─── Secure data layer (Supabase-backed) ────────────────────────────────────
@@ -1757,7 +1757,9 @@ function pluralOf(word) {
    inside a table column, workflowStages() inside a form — can read it without
    every caller needing a hook. syncWorkspace() runs from the auth provider
    whenever the company record changes. */
-const WS = { terms: {}, stages: DEFAULT_STAGES.slice(), modules: null, tasks: DEFAULT_TASKS_TRADES.slice() };
+// How a litre of fuel gets its price when it's charged to a job.
+const FUEL_BASES = [["month", "Average of that month's fill-ups"], ["week", "Average of that week's fill-ups"], ["fill", "The last fill-up before the work"]];
+const WS = { terms: {}, stages: DEFAULT_STAGES.slice(), modules: null, tasks: DEFAULT_TASKS_TRADES.slice(), costing: { burden: 0, trackFuel: false, fuelBasis: "month" } };
 let TERM_RE = null, TERM_MAP = null;
 
 const escapeRe = s => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -1794,6 +1796,12 @@ function syncWorkspace(company) {
   WS.tasks = Array.isArray(c.taskList)
     ? c.taskList.map(t => String(t || "").trim()).filter(Boolean)
     : (!c.industry || c.industry === "construction" || c.industry === "trucking" ? DEFAULT_TASKS_TRADES : DEFAULT_TASKS_OTHER).slice();
+  // Job costing answers (Settings → Job costing, or the setup's "How you work").
+  WS.costing = {
+    burden: Math.max(0, num(c.labourBurdenPct)),
+    trackFuel: !!c.trackFuel,
+    fuelBasis: FUEL_BASES.some(b => b[0] === c.fuelPriceBasis) ? c.fuelPriceBasis : "month",
+  };
 }
 
 // Rewrites app copy into the company's wording. Only ever called on strings the
@@ -1836,7 +1844,7 @@ const DEFAULT_SECONDARY = "#16A34A";
 // the guided workspace setup produces (wording, stages, sections).
 const BRANDING_KEYS = ["primaryColor", "secondaryColor", "logoUrl", "address", "phone", "email", "website", "shopAddress", "shopLat", "shopLng", "geofenceRadiusM",
   "industry", "industryDetail", "terms", "stages", "modules", "setupComplete", "setupCompletedAt", "setupSkipped", "setupPackage",
-  "payPeriod", "payAnchor", "taskList", "customFieldDefs", "quoteCalc", "priceList"];
+  "payPeriod", "payAnchor", "taskList", "customFieldDefs", "quoteCalc", "priceList", "labourBurdenPct", "trackFuel", "fuelPriceBasis"];
 
 function applyBranding(company) {
   const root = document.documentElement;
@@ -3616,7 +3624,8 @@ function HaulLoadsPage() {
     pickField("employeeName", "Driver", activeEmployeeNames(), { section: "Truck & driver" }),
     pickField("truck", "Truck", truckOptions(), { required: true, section: "Truck & driver" }),
     pickField("trailer", "Trailer", trailerOptions(), { section: "Truck & driver" }),
-    { key: "loadType", label: "Haul Type", type: "select", options: ["Delivery", "Hauling off / removal", "Between sites", "Stockpile move", "Custom haul"], section: "Truck & driver" },
+    { key: "loadType", label: "Haul Type", type: "select", options: ["Delivery", "Hauling off / removal", "Between sites", "Stockpile move", "Moving equipment", "Custom haul"], section: "Truck & driver" },
+    { key: "moved", label: "Equipment Moved", placeholder: "For a move: which machine went where", section: "Truck & driver" },
     { key: "material", label: "Material", type: "select", options: materials, section: "What & how much" },
     { key: "yards", label: "Quantity", type: "number", placeholder: "0", section: "What & how much" },
     { key: "unit", label: "Unit", type: "select", options: LOAD_UNITS, section: "What & how much" },
@@ -3629,6 +3638,7 @@ function HaulLoadsPage() {
     { key: "arriveTime", label: "Dumped", type: "time", section: "From & to" },
     { key: "ratePerUnit", label: "Rate per Unit ($)", type: "number", placeholder: "What you charge per yard / tonne / load", section: "Billing" },
     { key: "billable", label: "Bill this load to the client", type: "boolean", section: "Billing" },
+    { key: "tripCost", label: "Trip Cost to You ($)", type: "number", placeholder: "Leave blank to use the truck's cost per trip — type it for a hired truck", section: "Billing" },
     { key: "notes", label: "Notes", type: "textarea", placeholder: "Wait time, wet load, anything worth knowing…", section: "Billing" },
   ];
   const beforeSave = d => ({ ...d, yards: num(d.yards), unit: d.unit || "yards", amount: Math.round(num(d.yards) * num(d.ratePerUnit) * 100) / 100 });
@@ -3641,7 +3651,7 @@ function HaulLoadsPage() {
       { key: "entryDate", label: "Date" },
       { key: "truck", label: "Truck" },
       { key: "employeeName", label: "Driver" },
-      { key: "material", label: "Material", render: v => v || "—" },
+      { key: "material", label: "Material", render: (v, r) => (isMoveTrip(r) ? "🚚 Moved " + (r.moved || "equipment") : v || "—") },
       { key: "jobName", label: "Job" },
       { key: "yards", label: "Qty", render: (v, r) => (num(v) ? num(v) + " " + (r.unit || "yd") : "—") },
       { key: "amount", label: "Amount", render: v => (num(v) ? fmt(num(v)) : "—") },
@@ -4000,6 +4010,187 @@ function jobMoney(job) {
 }
 const jobsWithBillingIssues = () => getCol("jobs").map(job => ({ job, m: jobMoney(job) })).filter(x => x.m.issues.length > 0);
 
+/* ─── Job profit: what a job has cost so far, against what it brings in ──────
+   The crew already logs everything a job costs against the job - hours, machine
+   hours, materials, loads, sub bills - but nothing ever added it up against the
+   contract, so whether a job made money was found out after it was invoiced,
+   if at all. jobProfit() is that adding-up. Like jobMoney it is DERIVED on every
+   render from the records themselves; nothing is stored that could drift.
+
+   What counts as cost, and why:
+   - Labour: hours on the job x the person's pay rate, plus the company's payroll
+     taxes & WCB % on top (Settings → Job costing). Pay rate, not a billing rate.
+   - Fuel: only when fuel tracking is switched on. Machine hours on the job x that
+     machine's burn rate (litres an hour, typed on the machine or worked out from
+     its fill-ups) x the price of fuel at the time (month average, week average,
+     or the last fill-up - the company picks). Machine billing rates already
+     include fuel, so this is a cost line, not something added to the bill.
+   - Materials: quantity x the stocked item's "your cost", never the sell price.
+   - Trucking: every load hauled and every equipment move is a trip; a trip costs
+     what was typed on it (a hired truck), else the truck's cost per trip.
+   - Sub & vendor bills on the job.
+   Anything that can't be priced is named in `gaps` rather than counted as zero
+   silently, because a margin that is quietly too good is worse than one with a
+   warning on it. Machine wear, payments and insurance are not counted. */
+const fillPrice = f => (num(f.pricePerLitre) > 0 ? num(f.pricePerLitre)
+  : (num(f.litres) > 0 && num(f.totalCost) > 0 ? num(f.totalCost) / num(f.litres) : 0));
+// Monday of the week a date falls in, worked at local noon like addDays.
+const weekOf = iso => { const [y, m, d] = String(iso || "").split("-").map(Number); const dt = new Date(y, m - 1, d, 12); dt.setDate(dt.getDate() - ((dt.getDay() + 6) % 7)); return dateStr(dt); };
+const fuelFillsFor = eq => getCol("fuellogs").filter(f => (eq._id && f.equipmentId === eq._id) || (!f.equipmentId && sameName(f.equipmentName, eq.equipmentName)));
+
+// The price of a litre on a given day, by the company's chosen basis. Diesel is
+// only priced off diesel fill-ups (a gas pickup shouldn't set the excavator's
+// price) whenever both sides say what they burn.
+function fuelPriceOn(date, fuelType) {
+  const fills = getCol("fuellogs").filter(f => fillPrice(f) > 0 && f.entryDate && (!fuelType || !f.fuelType || f.fuelType === fuelType));
+  if (!fills.length) return null;
+  const avg = list => {
+    const L = list.reduce((t, f) => t + num(f.litres), 0);
+    return L > 0 ? list.reduce((t, f) => t + num(f.litres) * fillPrice(f), 0) / L : list.reduce((t, f) => t + fillPrice(f), 0) / list.length;
+  };
+  const basis = WS.costing.fuelBasis;
+  if (basis === "month") { const hit = fills.filter(f => f.entryDate.slice(0, 7) === date.slice(0, 7)); if (hit.length) return { price: avg(hit), how: "month average" }; }
+  if (basis === "week") { const w = weekOf(date); const hit = fills.filter(f => weekOf(f.entryDate) === w); if (hit.length) return { price: avg(hit), how: "week average" }; }
+  // The fill-up basis, or no fill-ups in that month/week: the last price paid
+  // on or before the day, else the first one after it.
+  const before = fills.filter(f => f.entryDate <= date).sort((a, b) => b.entryDate.localeCompare(a.entryDate));
+  const pick = before[0] || fills.slice().sort((a, b) => a.entryDate.localeCompare(b.entryDate))[0];
+  return { price: fillPrice(pick), how: basis === "fill" ? "last fill-up" : "nearest fill-up" };
+}
+
+// Litres an hour. A rate typed on the machine wins - the owner knows the
+// machine. Otherwise it's measured: litres put in after the first fill-up,
+// over the hour-meter span those fill-ups cover.
+function fuelBurn(eq) {
+  if (num(eq.fuelLitresPerHour) > 0) return { perHour: num(eq.fuelLitresPerHour), how: "set on the machine" };
+  const fills = fuelFillsFor(eq).filter(f => num(f.hourMeter) > 0).sort((a, b) => num(a.hourMeter) - num(b.hourMeter));
+  if (fills.length < 2) return null;
+  const span = num(fills[fills.length - 1].hourMeter) - num(fills[0].hourMeter);
+  const litres = fills.slice(1).reduce((t, f) => t + num(f.litres), 0);
+  return span > 0 && litres > 0 ? { perHour: litres / span, how: "from " + fills.length + " fill-ups" } : null;
+}
+
+// One fill-up. A higher hour-meter or odometer reading also moves the
+// machine's running totals forward, the same way the vehicle log book does,
+// so service reminders keep counting.
+function logFuelFill({ equipmentName, litres, pricePerLitre, totalCost, hourMeter, odometer, employeeName, entryDate, note, source }) {
+  const name = String(equipmentName || "").trim();
+  const L = num(litres);
+  if (!name || L <= 0) return null;
+  const eq = getCol("equipment").find(e => (e.equipmentName || "").trim() === name);
+  const ppl = num(pricePerLitre) > 0 ? num(pricePerLitre) : (num(totalCost) > 0 ? num(totalCost) / L : 0);
+  const rec = db.create("fuellogs", {
+    equipmentId: eq ? eq._id : "", equipmentName: eq ? eq.equipmentName : name, fuelType: eq ? eq.fuelType || "" : "",
+    entryDate: entryDate || today(), litres: L,
+    pricePerLitre: ppl ? Math.round(ppl * 1000) / 1000 : "", totalCost: ppl ? Math.round(L * ppl * 100) / 100 : "",
+    hourMeter: num(hourMeter) > 0 ? num(hourMeter) : "", odometer: num(odometer) > 0 ? num(odometer) : "",
+    employeeName: employeeName || "", note: note || "", source: source || "",
+  });
+  if (eq) {
+    const patch = {};
+    if (num(hourMeter) > num(eq.totalHours)) patch.totalHours = num(hourMeter);
+    if (num(odometer) > num(eq.currentMileage)) patch.currentMileage = num(odometer);
+    if (Object.keys(patch).length) db.update("equipment", { ...eq, ...patch });
+  }
+  return rec;
+}
+
+const onJob = job => r => (r.jobId && r.jobId === job._id) || (!r.jobId && r.jobName && sameName(r.jobName, job.jobTitle));
+const isMoveTrip = l => /moving equipment/i.test(l.loadType || "");
+
+function jobProfit(job) {
+  const m = jobMoney(job);
+  const fuelOn = WS.costing.trackFuel;
+  const burdenPct = WS.costing.burden;
+  const gaps = [];
+  const here = onJob(job);
+  const eqAll = getCol("equipment");
+  const findEq = (id, name) => (id && eqAll.find(e => e._id === id)) || eqAll.find(e => (e.equipmentName || "").trim() === String(name || "").trim());
+
+  // Labour. Legacy "mobile-clock" rows are a shift, not job time - excluded
+  // everywhere "logged" hours are counted.
+  const emps = getCol("employees");
+  const rateOf = name => { const e = emps.find(x => sameName(x.fullName, name)); return e ? num(e.hourlyRate) : 0; };
+  let labourHours = 0, labourPay = 0;
+  const noRate = new Set();
+  entriesForJob(job).filter(e => e.source !== "mobile-clock" && num(e.hoursWorked) > 0).forEach(e => {
+    const h = num(e.hoursWorked), r = rateOf(e.employeeName);
+    labourHours += h; labourPay += h * r;
+    if (!r) noRate.add(e.employeeName || "someone with no name");
+  });
+  const labourBurden = labourPay * burdenPct / 100;
+  if (noRate.size) gaps.push("No pay rate on file for " + [...noRate].join(", ") + " — their hours count as $0. Set it on Employees.");
+
+  // Machines on the job, with the fuel each one burned there.
+  const machines = {};
+  getCol("equipmentlogs").filter(here).forEach(l => {
+    const eq = findEq(l.equipmentId, l.equipmentName);
+    const key = eq ? eq._id : "n:" + l.equipmentName;
+    const row = machines[key] || (machines[key] = { key, name: eq ? eq.equipmentName : l.equipmentName, eq, hours: 0, billed: 0, litres: 0, fuelCost: 0, burn: eq ? fuelBurn(eq) : null, unpriced: false });
+    row.hours += num(l.hoursUsed);
+    row.billed += num(l.cost);
+    if (fuelOn && row.burn) {
+      const L = num(l.hoursUsed) * row.burn.perHour;
+      row.litres += L;
+      const p = fuelPriceOn(l.entryDate || today(), eq && eq.fuelType);
+      if (p) row.fuelCost += L * p.price; else row.unpriced = true;
+    }
+  });
+  const machineList = Object.values(machines).sort((a, b) => b.hours - a.hours);
+  const fuelLitres = machineList.reduce((t, r) => t + r.litres, 0);
+  const fuelCost = machineList.reduce((t, r) => t + r.fuelCost, 0);
+  const equipBilled = machineList.reduce((t, r) => t + r.billed, 0);
+  if (fuelOn) {
+    const noBurn = machineList.filter(r => !r.burn && r.hours > 0).map(r => r.name);
+    if (noBurn.length) gaps.push("No fuel burn rate yet for " + noBurn.join(", ") + " — set litres an hour on the machine, or log two fill-ups with the hour meter.");
+    if (machineList.some(r => r.unpriced)) gaps.push("No fuel prices logged yet, so fuel counts as $0. Log a fill-up with its price.");
+  }
+
+  // Materials at what they cost the company.
+  const inv = getCol("inventory");
+  let matCost = 0, matBilled = 0;
+  const noCost = new Set();
+  getCol("materiallogs").filter(here).forEach(x => {
+    const item = (x.inventoryId && inv.find(i => i._id === x.inventoryId)) || inv.find(i => (i.materialName || "").trim().toLowerCase() === String(x.materialName || "").trim().toLowerCase());
+    const c = item ? num(item.unitCost) : 0;
+    matBilled += num(x.cost);
+    if (c > 0) matCost += num(x.quantity) * c; else noCost.add(x.materialName || "a material");
+  });
+  if (noCost.size) gaps.push("No “your cost” on " + [...noCost].join(", ") + " — counted as $0. Set it on Inventory.");
+
+  // Trucking: every load and every move is a trip.
+  let truckCost = 0, hauls = 0, moves = 0, loadsBilled = 0;
+  const noTrip = new Set();
+  getCol("loads").filter(here).forEach(l => {
+    if (isMoveTrip(l)) moves++; else hauls++;
+    if (l.billable !== false) loadsBilled += num(l.amount);
+    const typed = l.tripCost !== "" && l.tripCost != null && !isNaN(parseFloat(l.tripCost));
+    const truck = findEq("", l.truck);
+    const c = typed ? num(l.tripCost) : (truck ? num(truck.costPerTrip) : 0);
+    if (c > 0) truckCost += c; else noTrip.add(l.truck || "a load with no truck");
+  });
+  if (noTrip.size) gaps.push("No cost per trip on " + [...noTrip].join(", ") + " — those trips count as $0. Set it on the truck in Equipment.");
+
+  const subs = m.costOut;
+  const cost = labourPay + labourBurden + fuelCost + matCost + truckCost + subs;
+  // What the job brings in: the contract, once a quote is accepted. Before
+  // that, what's been invoiced; before that, the logged work at your own rates.
+  const mob = job.mobilization ? num(job.mobilizationCost) : 0;
+  const loggedValue = equipBilled + matBilled + loadsBilled + mob;
+  let revenue = null, basis = "";
+  if (m.accepted.length) { revenue = m.contract; basis = "Contract"; }
+  else if (m.invoiced > 0) { revenue = m.invoiced; basis = "Invoiced so far"; }
+  else if (loggedValue > 0) { revenue = loggedValue; basis = "Logged work at your rates"; }
+  const margin = revenue === null ? null : revenue - cost;
+  const marginPct = revenue ? margin / revenue * 100 : null;
+  return {
+    revenue, basis, cost, margin, marginPct, loggedValue,
+    labourHours, labourPay, labourBurden, burdenPct,
+    machineList, fuelOn, fuelLitres, fuelCost, equipBilled,
+    matCost, matBilled, truckCost, hauls, moves, subs, gaps,
+  };
+}
+
 // Builds a progress (or final) invoice against the accepted quote, plus any
 // approved change orders ticked, and saves it as its own document.
 function createJobInvoice(job, company, { mode, value, coIds }) {
@@ -4048,6 +4239,105 @@ function createJobFromQuote(q, user) {
   });
   db.update("quotes", { ...q, jobId: job._id, jobReference: job.jobTitle });
   return job;
+}
+
+// The job's profit, owners/managers only (it's behind the same canMoney gate as
+// the contract). Margin first, then where the cost came from, then the machines
+// that ran here - with the fuel each one burned when fuel tracking is on.
+function JobProfitPanel({ job }) {
+  const { navigate } = useRouter();
+  const p = jobProfit(job);
+  const pct = v => (v === null || !isFinite(v) ? "—" : (Math.round(v * 10) / 10) + "%");
+  const tone = p.margin === null ? C.text : p.margin < 0 ? "#DC2626" : C.green;
+  const box = { background: C.surfaceAlt, borderRadius: 8, padding: "10px 12px" };
+  const cell = (label, v, color, sub) => (
+    <div style={box}>
+      <div style={{ fontSize: 10, fontWeight: 700, color: C.textMuted, textTransform: "uppercase", letterSpacing: "0.5px" }}>{label}</div>
+      <div style={{ fontSize: 17, fontWeight: 800, color: color || C.text }}>{v}</div>
+      {sub && <div style={{ fontSize: 11, color: C.textMuted }}>{sub}</div>}
+    </div>
+  );
+  const lines = [
+    ["Labour", p.labourPay + p.labourBurden, p.labourHours.toFixed(1) + " h" + (p.burdenPct > 0 ? " · incl. " + p.burdenPct + "% payroll taxes & WCB (" + fmt(p.labourBurden) + ")" : " · pay only, no payroll taxes or WCB set")],
+    p.fuelOn ? ["Fuel", p.fuelCost, Math.round(p.fuelLitres).toLocaleString() + " L burned by the machines below"] : null,
+    ["Materials", p.matCost, "at your cost" + (p.matBilled > 0 ? " · billed at " + fmt(p.matBilled) : "")],
+    ["Trucking", p.truckCost, p.hauls + " load" + (p.hauls === 1 ? "" : "s") + " hauled · " + p.moves + " equipment move" + (p.moves === 1 ? "" : "s")],
+    ["Sub & vendor bills", p.subs, ""],
+  ].filter(Boolean);
+  const th = { textAlign: "left", fontSize: 10, fontWeight: 700, color: C.textMuted, textTransform: "uppercase", letterSpacing: "0.5px", padding: "6px 8px", borderBottom: "1px solid " + C.border };
+  const td = { padding: "7px 8px", borderBottom: "1px solid " + C.border, fontSize: 13 };
+  const right = { ...td, textAlign: "right", whiteSpace: "nowrap" };
+
+  return (
+    <div style={{ marginTop: 18, paddingTop: 14, borderTop: "1px solid " + C.border }}>
+      <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Job profit <span style={{ fontWeight: 400, color: C.textMuted, fontSize: 11 }}>(before tax, so far)</span></div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))", gap: 8, marginBottom: 10 }}>
+        {cell("Bringing in", p.revenue === null ? "—" : fmt(p.revenue), null, p.basis || "No contract or logged work yet")}
+        {cell("Cost so far", fmt(p.cost))}
+        {cell("Margin", p.margin === null ? "—" : fmt(p.margin), tone, pct(p.marginPct))}
+      </div>
+      {p.margin !== null && p.margin < 0 && (
+        <div style={{ background: "#FEF2F2", border: "1px solid #FECACA", color: "#991B1B", borderRadius: 8, padding: "8px 12px", marginBottom: 10, fontSize: 12.5, fontWeight: 600 }}>
+          This job has cost {fmt(-p.margin)} more than it's bringing in.
+        </div>
+      )}
+      <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 12 }}>
+        <tbody>
+          {lines.map(([label, v, note]) => (
+            <tr key={label}>
+              <td style={{ ...td, fontWeight: 600, width: 150 }}>{label}</td>
+              <td style={{ ...td, color: C.textMuted, fontSize: 12 }}>{note}</td>
+              <td style={right}>{fmt(v)}</td>
+            </tr>
+          ))}
+          <tr><td style={{ ...td, fontWeight: 800 }}>Total cost</td><td style={td}></td><td style={{ ...right, fontWeight: 800 }}>{fmt(p.cost)}</td></tr>
+        </tbody>
+      </table>
+
+      <div style={{ fontSize: 13, fontWeight: 700, margin: "4px 0 6px" }}>Equipment on this job</div>
+      {p.machineList.length === 0
+        ? <p style={{ fontSize: 12.5, color: C.textMuted, marginBottom: 8 }}>No machine hours logged on this job yet.</p>
+        : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse", marginBottom: 8 }}>
+              <thead><tr>
+                <th style={th}>Machine</th><th style={{ ...th, textAlign: "right" }}>Hours</th><th style={{ ...th, textAlign: "right" }}>Billed</th>
+                {p.fuelOn && <><th style={{ ...th, textAlign: "right" }}>Fuel used</th><th style={{ ...th, textAlign: "right" }}>Fuel cost</th></>}
+              </tr></thead>
+              <tbody>
+                {p.machineList.map(r => (
+                  <tr key={r.key}>
+                    <td style={td}>{r.name}{p.fuelOn && r.burn && <div style={{ fontSize: 11, color: C.textMuted }}>{(Math.round(r.burn.perHour * 10) / 10)} L/hr · {r.burn.how}</div>}</td>
+                    <td style={right}>{r.hours.toFixed(1)}</td>
+                    <td style={right}>{fmt(r.billed)}</td>
+                    {p.fuelOn && <>
+                      <td style={right}>{r.burn ? Math.round(r.litres).toLocaleString() + " L" : "—"}</td>
+                      <td style={right}>{r.burn && !r.unpriced ? fmt(r.fuelCost) : "—"}</td>
+                    </>}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      {!p.fuelOn && p.machineList.length > 0 && (
+        <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 8 }}>
+          Want the fuel each machine burned here, and what it cost? <button type="button" onClick={() => navigate("settings")} style={{ background: "none", border: "none", color: C.accent, fontWeight: 600, cursor: "pointer", padding: 0, fontSize: 12 }}>Turn on fuel tracking in Settings</button>.
+        </div>
+      )}
+      {p.fuelOn && p.machineList.length > 0 && (
+        <div style={{ fontSize: 11.5, color: C.textMuted, marginBottom: 8 }}>Your machine rates already include fuel — this is what it cost you, not extra on the bill. Priced by {(FUEL_BASES.find(b => b[0] === WS.costing.fuelBasis) || FUEL_BASES[0])[1].toLowerCase()}.</div>
+      )}
+
+      {p.gaps.length > 0 && (
+        <div style={{ background: "#FFFBEB", border: "1px solid #FDE68A", color: "#92400E", borderRadius: 8, padding: "8px 12px", marginTop: 6, fontSize: 12 }}>
+          <div style={{ fontWeight: 700, marginBottom: 2 }}>Missing numbers — the margin is better than it really is until these are filled in:</div>
+          {p.gaps.map((g, i) => <div key={i}>• {g}</div>)}
+        </div>
+      )}
+      <div style={{ fontSize: 11, color: C.textMuted, marginTop: 6 }}>Not counted: machine wear, payments and insurance.</div>
+    </div>
+  );
 }
 
 function JobBillingPanel({ job }) {
@@ -4198,6 +4488,8 @@ function JobBillingPanel({ job }) {
           </div>
         </>
       )}
+
+      {canMoney && <JobProfitPanel job={live} />}
 
       <div style={{ fontSize: 13, fontWeight: 700, margin: "16px 0 8px" }}>Time by task</div>
       <TaskHoursTable entries={entries} rateFor={canMoney ? rateFor : null} showJobs={false} emptyText="No time logged on this job yet." />
@@ -4384,6 +4676,117 @@ function PayablesPage() {
   />;
 }
 
+/* ─── Fuel fill-ups ───────────────────────────────────────────────────────────
+   Only shown when the company has switched fuel tracking on (Settings → Job
+   costing). One `fuellogs` row per fill: machine, litres, price, and the hour
+   meter or odometer at the pump - two fill-ups with readings are what turn
+   into the machine's litres-an-hour. The same form sits on the machine's page,
+   the desktop Daily Log and the field app's Daily Log, and all three save
+   through logFuelFill. The phone's goes through the offline queue, because the
+   fuel tank is rarely where the signal is. */
+const emptyFuelFill = () => ({ equipment: "", entryDate: today(), litres: "", price: "", total: "", hourMeter: "", odometer: "", note: "" });
+function FuelFillForm({ fixedEq, employeeName, mobile, queued, onSaved }) {
+  useDataVersion();
+  const equipment = getCol("equipment").filter(e => (e.fuelType || "") !== "None" && (e.fuelType || "") !== "Electric");
+  const [f, setF] = useState(() => ({ ...emptyFuelFill(), equipment: fixedEq ? fixedEq.equipmentName : "" }));
+  const [msg, setMsg] = useState("");
+  const set = (k, v) => setF(x => ({ ...x, [k]: v }));
+  const eq = fixedEq || equipment.find(e => (e.equipmentName || "").trim() === f.equipment.trim());
+  const truck = eq ? isTruckType(eq.equipmentType) : null;
+  const L = num(f.litres);
+  const ppl = num(f.price) > 0 ? num(f.price) : (num(f.total) > 0 && L > 0 ? num(f.total) / L : 0);
+  const inp = mobile ? mInput : { ...inputCls, width: "100%" };
+  const lbl = mobile ? mLbl : { fontSize: 11, fontWeight: 700, color: C.textMuted, display: "block", marginBottom: 4, textTransform: "uppercase", letterSpacing: "0.5px" };
+  const listId = "fuel-eq-" + (mobile ? "m" : "d");
+
+  const save = () => {
+    if (!String(f.equipment || "").trim()) { setMsg("Pick the machine you filled."); return; }
+    if (!(L > 0)) { setMsg("How many litres went in?"); return; }
+    const offline = navigator.onLine === false;
+    const run = () => logFuelFill({
+      equipmentName: f.equipment, litres: L, pricePerLitre: f.price, totalCost: f.total,
+      hourMeter: f.hourMeter, odometer: f.odometer, employeeName, entryDate: mobile ? today() : f.entryDate,
+      note: f.note, source: mobile ? "mobile-fuel" : "desktop-fuel",
+    });
+    if (queued) fieldQueued(run); else run();
+    notifyData();
+    setF({ ...emptyFuelFill(), equipment: fixedEq ? fixedEq.equipmentName : "" });
+    setMsg(offline && queued ? "Saved on this phone ✓ — it'll sync when you're back in range" : "Fill-up saved ✓");
+    setTimeout(() => setMsg(""), 2500);
+    if (onSaved) onSaved();
+  };
+
+  const half = mobile ? { flex: 1 } : { flex: 1, minWidth: 120 };
+  return (
+    <div>
+      {!fixedEq && (
+        <>
+          <label style={{ ...lbl, marginTop: 0 }}>Machine</label>
+          <input list={listId} value={f.equipment} onChange={e => set("equipment", e.target.value)} placeholder="Pick the machine or truck" style={inp} />
+          <datalist id={listId}>{equipment.map(e => <option key={e._id} value={e.equipmentName} />)}</datalist>
+        </>
+      )}
+      <div style={{ display: "flex", gap: 10, marginTop: 6, flexWrap: "wrap" }}>
+        {!mobile && <div style={half}><label style={lbl}>Date</label><input type="date" value={f.entryDate} onChange={e => set("entryDate", e.target.value)} style={inp} /></div>}
+        <div style={half}><label style={lbl}>Litres</label><input type="number" inputMode="decimal" min="0" step="any" value={f.litres} onChange={e => set("litres", e.target.value)} placeholder="0" style={inp} /></div>
+        <div style={half}><label style={lbl}>Price / litre</label><input type="number" inputMode="decimal" min="0" step="any" value={f.price} onChange={e => set("price", e.target.value)} placeholder="1.65" style={inp} /></div>
+        <div style={half}><label style={lbl}>or Total $</label><input type="number" inputMode="decimal" min="0" step="any" value={f.total} onChange={e => set("total", e.target.value)} placeholder="0.00" style={inp} /></div>
+      </div>
+      <div style={{ display: "flex", gap: 10, marginTop: 6, flexWrap: "wrap" }}>
+        {truck !== true && <div style={half}><label style={lbl}>Hour meter</label><input type="number" inputMode="decimal" min="0" step="any" value={f.hourMeter} onChange={e => set("hourMeter", e.target.value)} placeholder={eq && eq.totalHours ? "Last: " + num(eq.totalHours) : "Reading at the pump"} style={inp} /></div>}
+        {truck !== false && <div style={half}><label style={lbl}>Odometer (km)</label><input type="number" inputMode="numeric" min="0" value={f.odometer} onChange={e => set("odometer", e.target.value)} placeholder={eq && eq.currentMileage ? "Last: " + num(eq.currentMileage) : "Reading at the pump"} style={inp} /></div>}
+      </div>
+      {L > 0 && ppl > 0 && <div style={{ fontSize: 12, color: C.textMuted, marginTop: 6 }}>{L} L at {money(ppl)}/L = <strong style={{ color: C.text }}>{money(L * ppl)}</strong></div>}
+      <div style={{ fontSize: 11, color: C.textMuted, marginTop: 6 }}>No price? Save it anyway — the litres still count, and the job uses the {(FUEL_BASES.find(b => b[0] === WS.costing.fuelBasis) || FUEL_BASES[0])[1].toLowerCase()}.</div>
+      {msg && <div style={{ fontSize: 12.5, color: msg.includes("✓") ? C.green : "#DC2626", fontWeight: 600, marginTop: 8, textAlign: mobile ? "center" : "left" }}>{msg}</div>}
+      <button type="button" onClick={save} style={mobile ? { ...mBtn, background: C.secondary, color: "#fff", marginTop: 10 } : { ...btnSecondary, marginTop: 10 }}>⛽ Save fill-up</button>
+    </div>
+  );
+}
+
+function EquipmentFuelPanel({ eq }) {
+  const { user } = useAuth();
+  const [, setTick] = useState(0);
+  useDataVersion();
+  const live = db.getById("equipment", eq._id) || eq;
+  const fills = fuelFillsFor(live).slice().sort((a, b) => (b.entryDate || "").localeCompare(a.entryDate || "") || num(b.hourMeter) - num(a.hourMeter));
+  const burn = fuelBurn(live);
+  const canEdit = !!(user && (user.isOwner || user.role === "Owner" || user.role === "Manager"));
+  const del = async f => {
+    if (!(await confirmDialog("Delete this fill-up (" + num(f.litres) + " L on " + f.entryDate + ")?"))) return;
+    db.remove("fuellogs", f._id); setTick(t => t + 1);
+  };
+  return (
+    <div>
+      <div style={{ fontSize: 13, marginBottom: 10 }}>
+        {burn
+          ? <>Burns about <strong>{Math.round(burn.perHour * 10) / 10} L an hour</strong> <span style={{ color: C.textMuted }}>({burn.how})</span></>
+          : <span style={{ color: C.textMuted }}>No burn rate yet. Log two fill-ups with the hour meter, or type “Fuel Burn (L/hr)” on this machine.</span>}
+      </div>
+      <div style={{ background: C.surfaceAlt, borderRadius: 8, padding: 12, marginBottom: 12 }}>
+        <FuelFillForm fixedEq={live} employeeName={(user && user.name) || ""} onSaved={() => setTick(t => t + 1)} />
+      </div>
+      {fills.length === 0
+        ? <p style={{ color: C.textMuted, fontSize: 13 }}>No fill-ups logged on this machine yet.</p>
+        : (
+          <DataTable
+            columns={[
+              { key: "entryDate", label: "Date" },
+              { key: "litres", label: "Litres", render: v => num(v).toLocaleString() },
+              { key: "pricePerLitre", label: "$/L", render: v => (num(v) ? money(num(v)) : "—") },
+              { key: "totalCost", label: "Total", render: v => (num(v) ? fmt(num(v)) : "—") },
+              { key: "hourMeter", label: "Reading", render: (v, r) => (num(v) ? num(v) + " h" : num(r.odometer) ? num(r.odometer).toLocaleString() + " km" : "—") },
+              { key: "employeeName", label: "By" },
+              ...(canEdit ? [{ key: "_del", label: "", render: (_v, r) => <button type="button" onClick={() => del(r)} title="Delete" style={{ background: "none", border: "none", color: "#DC2626", cursor: "pointer" }}>🗑</button> }] : []),
+            ]}
+            rows={fills}
+            emptyMessage="No fill-ups yet."
+          />
+        )}
+    </div>
+  );
+}
+
 const EQUIPMENT_FIELDS = (warehouseNames = []) => [
   { key: "equipmentName", label: "Equipment Name / Unit #", required: true, placeholder: "Excavator CAT 320, Truck 7", section: "Machine" },
   { key: "equipmentType", label: "Type", type: "select", options: EQUIPMENT_TYPES, placeholder: "Select type…", section: "Machine" },
@@ -4410,6 +4813,8 @@ const EQUIPMENT_FIELDS = (warehouseNames = []) => [
   { key: "purchaseDate", label: "Purchase Date", type: "date", section: "Ownership & billing" },
   { key: "purchasePrice", label: "Purchase Price ($)", type: "number", section: "Ownership & billing" },
   { key: "billingRatePerHour", label: "Billing Rate ($/hr)", type: "number", placeholder: "150.00", section: "Ownership & billing" },
+  { key: "fuelLitresPerHour", label: "Fuel Burn (L/hr)", type: "number", placeholder: "Leave blank to work it out from fill-ups", section: "Job costing" },
+  { key: "costPerTrip", label: "Cost per Trip ($) — trucks", type: "number", placeholder: "What one load or one equipment move costs you", section: "Job costing" },
   { key: "warehouse", label: "Kept At", type: "datalist", options: warehouseNames, placeholder: "Which yard or shop?", section: "Ownership & billing" },
   { key: "description", label: "Description", type: "textarea", placeholder: "Attachments it has, what it's good for…", section: "Notes" },
   { key: "maintenanceNotes", label: "Maintenance Notes", type: "textarea", placeholder: "Recent work, known problems, parts numbers…", section: "Notes" },
@@ -4447,6 +4852,12 @@ function EquipmentPage() {
           <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>Next service</h3>
           <EquipmentServicePanel eq={eq} />
         </div>
+        {WS.costing.trackFuel && (
+          <div style={{ marginTop: 12, paddingTop: 16, borderTop: "1px solid " + C.border }}>
+            <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>Fuel</h3>
+            <EquipmentFuelPanel eq={eq} />
+          </div>
+        )}
         <div style={{ marginTop: 12, paddingTop: 16, borderTop: "1px solid " + C.border }}>
           <h3 style={{ fontSize: 14, fontWeight: 700, marginBottom: 10 }}>Equipment Log</h3>
           {logs.length === 0
@@ -8435,6 +8846,20 @@ function DLMaterialEditor({ rows, inventory, listId, onChange }) {
   );
 }
 
+// Load hauled or equipment moved - the two kinds of truck trip (loadRowRecord).
+function TripKindToggle({ value, onChange, big }) {
+  const opt = (k, label) => {
+    const on = (value || "haul") === k;
+    return (
+      <button type="button" onClick={() => onChange(k)} style={{
+        flex: 1, padding: big ? "9px 8px" : "5px 10px", fontSize: big ? 13 : 12, fontWeight: 700, cursor: "pointer", borderRadius: 6,
+        border: "1px solid " + (on ? C.secondary : C.border), background: on ? C.secondary : C.surface, color: on ? "#fff" : C.text,
+      }}>{label}</button>
+    );
+  };
+  return <div style={{ display: "flex", gap: 6, marginBottom: 8, maxWidth: big ? "none" : 340 }}>{opt("haul", "🚛 Hauled a load")}{opt("move", "🚚 Moved equipment")}</div>;
+}
+
 // One row per load, each with its own truck — the same shape the scale ticket
 // comes in, so the right truck/yards/ticket combination reaches the billing export.
 function DLLoadEditor({ rows, trucks, listId, onChange }) {
@@ -8442,22 +8867,29 @@ function DLLoadEditor({ rows, trucks, listId, onChange }) {
   return (
     <div style={{ background: C.surfaceAlt, borderRadius: 8, padding: 12, marginTop: 8 }}>
       {rows.map((r, i) => (
-        <DLRowBox key={r.id} label={"Load " + (i + 1)} onRemove={rows.length > 1 ? () => onChange(rows.filter(x => x.id !== r.id)) : null}>
+        <DLRowBox key={r.id} label={(r.kind === "move" ? "Move " : "Load ") + (i + 1)} onRemove={rows.length > 1 ? () => onChange(rows.filter(x => x.id !== r.id)) : null}>
+          <TripKindToggle value={r.kind} onChange={v => upd(r.id, "kind", v)} />
           <div className="row-wrap" style={{ gap: 12 }}>
             <Field label="Truck" style={{ marginBottom: 0 }}>
               <input list={listId} value={r.truck} onChange={e => upd(r.id, "truck", e.target.value)} placeholder="Pick or type a truck" style={{ ...inputCls, width: 220 }} />
             </Field>
-            <Field label="Yards" style={{ marginBottom: 0 }}>
-              <input type="number" min="0" step="any" value={r.yards} onChange={e => upd(r.id, "yards", e.target.value)} placeholder="0" style={{ ...inputCls, width: 110 }} />
-            </Field>
-            <Field label="Ticket #" style={{ marginBottom: 0 }}>
-              <input value={r.ticketNumber} onChange={e => upd(r.id, "ticketNumber", e.target.value)} placeholder="Scale ticket #" style={{ ...inputCls, width: 160 }} />
-            </Field>
+            {r.kind === "move" ? (
+              <Field label="What Was Moved" style={{ marginBottom: 0 }}>
+                <input value={r.moved || ""} onChange={e => upd(r.id, "moved", e.target.value)} placeholder="e.g. CAT 320 to the Smith site" style={{ ...inputCls, width: 280 }} />
+              </Field>
+            ) : <>
+              <Field label="Yards" style={{ marginBottom: 0 }}>
+                <input type="number" min="0" step="any" value={r.yards} onChange={e => upd(r.id, "yards", e.target.value)} placeholder="0" style={{ ...inputCls, width: 110 }} />
+              </Field>
+              <Field label="Ticket #" style={{ marginBottom: 0 }}>
+                <input value={r.ticketNumber} onChange={e => upd(r.id, "ticketNumber", e.target.value)} placeholder="Scale ticket #" style={{ ...inputCls, width: 160 }} />
+              </Field>
+            </>}
           </div>
         </DLRowBox>
       ))}
       <datalist id={listId}>{trucks.map(eq => <option key={eq._id} value={eq.equipmentName} />)}</datalist>
-      <button type="button" onClick={() => onChange([...rows, emptyLoadRow()])} style={btnOutline}>+ Add load</button>
+      <button type="button" onClick={() => onChange([...rows, emptyLoadRow()])} style={btnOutline}>+ Add trip</button>
     </div>
   );
 }
@@ -8511,7 +8943,7 @@ function DailyLogPage() {
 
   const rowEquip = r => (r.equipmentUse ? r.equipRows.filter(x => x.equipment && num(x.hours) > 0) : []);
   const rowMats = r => (r.materialsUse ? r.materialRows.filter(x => String(x.item || "").trim() && num(x.qty) > 0) : []);
-  const rowLoads = r => (r.hauling ? r.loads.filter(x => x.truck && (x.yards || x.ticketNumber)) : []);
+  const rowLoads = r => (r.hauling ? r.loads.filter(loadRowOk) : []);
   const rowHasSomething = r => !!(r.jobId || String(r.workDone || "").trim() || r.maintenance
     || rowEquip(r).length || rowMats(r).length || rowLoads(r).length);
 
@@ -8563,7 +8995,7 @@ function DailyLogPage() {
 
       loads.forEach(l => db.create("loads", {
         employeeName, entryDate, jobId: r.jobId, jobName: r.jobName,
-        truck: l.truck, yards: num(l.yards), ticketNumber: l.ticketNumber,
+        ...loadRowRecord(l),
         source: "desktop-daily-log",
       }));
       equip.forEach(x => logEquipmentUsage({
@@ -8593,7 +9025,7 @@ function DailyLogPage() {
         r.jobName, r.contract, r.workDone, r.startTime, r.endTime, hoursBetween(r.startTime, r.endTime).toFixed(2),
         summarise(rowEquip(r), x => x.equipment + " " + num(x.hours).toFixed(2) + "h"),
         summarise(rowMats(r), x => num(x.qty) + " " + (x.unit || "") + " " + x.item),
-        summarise(rowLoads(r), x => x.truck + " " + num(x.yards) + "yd" + (x.ticketNumber ? " #" + x.ticketNumber : "")),
+        summarise(rowLoads(r), x => x.kind === "move" ? x.truck + " moved " + x.moved : x.truck + " " + num(x.yards) + "yd" + (x.ticketNumber ? " #" + x.ticketNumber : "")),
         r.maintenance ? r.maintUnit + (r.maintMileage ? " " + r.maintMileage + "km" : "") + (r.maintHours ? " " + r.maintHours + "hrs" : "") : "",
         r.mileage, r.notes,
       ]),
@@ -8699,7 +9131,7 @@ function DailyLogPage() {
 
               <label style={{ ...sectionLbl, marginTop: 12 }}>
                 <input type="checkbox" checked={r.hauling} onChange={() => toggleSection(r, "hauling", "loads", emptyLoadRow)} style={{ accentColor: C.secondary, width: 16, height: 16 }} />
-                🚛 Loads hauled
+                🚛 Loads hauled / equipment moved
               </label>
               {r.hauling && (
                 <DLLoadEditor rows={r.loads} trucks={trucks} listId={"dl-truck-" + r.id}
@@ -8719,6 +9151,15 @@ function DailyLogPage() {
           <button type="button" onClick={submit} style={btnSecondary}>Submit Daily Log</button>
         </div>
       </div>
+
+      {/* Same as the field app: fill-ups sit beside the log, not in a row. */}
+      {WS.costing.trackFuel && (
+        <div style={{ ...card, marginBottom: 20 }}>
+          <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>⛽ Fuel fill-ups</h3>
+          <p style={{ fontSize: 12.5, color: C.textMuted, marginBottom: 12 }}>Each fill-up, with the hour meter, is how a machine's litres an hour get worked out for job costing.</p>
+          <FuelFillForm employeeName={employeeName} />
+        </div>
+      )}
     </div>
   );
 }
@@ -9984,6 +10425,60 @@ function TaskHoursTable({ entries, rateFor, showJobs = true, emptyText }) {
   );
 }
 
+// Every job's margin on one screen - the same jobProfit() the job page shows,
+// so the two can't disagree. Open jobs by default; finished ones behind a switch.
+// Deliberately not tied to the date filter above: a job's profit is the whole job.
+function JobsProfitCard() {
+  const dataVersion = useDataVersion();
+  const [showDone, setShowDone] = useState(false);
+  const rows = useMemo(() => getCol("jobs")
+    .filter(j => showDone || !(JOB_DONE_RE.test(j.jobStatus || "") || /cancel/i.test(j.jobStatus || "")))
+    .map(job => ({ job, p: jobProfit(job) }))
+    .filter(x => x.p.cost > 0 || x.p.revenue !== null)
+    .sort((a, b) => (a.p.margin === null ? 1 : 0) - (b.p.margin === null ? 1 : 0) || (a.p.marginPct ?? 0) - (b.p.marginPct ?? 0)),
+  [dataVersion, showDone]);
+  const th = { textAlign: "left", fontSize: 10, fontWeight: 700, color: C.textMuted, textTransform: "uppercase", letterSpacing: "0.5px", padding: "6px 8px", borderBottom: "1px solid " + C.border };
+  const td = { padding: "7px 8px", borderBottom: "1px solid " + C.border, fontSize: 13 };
+  const r = { ...td, textAlign: "right", whiteSpace: "nowrap" };
+  const gapsTotal = rows.filter(x => x.p.gaps.length).length;
+  return (
+    <div style={{ ...card, marginBottom: 20 }}>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", gap: 12, flexWrap: "wrap" }}>
+        <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Job profit</h3>
+        <Checkbox checked={showDone} onChange={() => setShowDone(v => !v)} label="Show finished jobs" />
+      </div>
+      <div style={{ fontSize: 12, color: C.textMuted, marginBottom: 12 }}>
+        What each job has cost so far against what it's bringing in — worst margin first. Open a job for the breakdown.
+      </div>
+      {rows.length === 0
+        ? <p style={{ fontSize: 13, color: C.textMuted }}>No job has any cost or contract on it yet.</p>
+        : (
+          <div style={{ overflowX: "auto" }}>
+            <table style={{ width: "100%", borderCollapse: "collapse" }}>
+              <thead><tr>
+                <th style={th}>Job</th><th style={th}>Against</th><th style={{ ...th, textAlign: "right" }}>Bringing in</th>
+                <th style={{ ...th, textAlign: "right" }}>Cost so far</th><th style={{ ...th, textAlign: "right" }}>Margin</th><th style={{ ...th, textAlign: "right" }}>%</th>
+              </tr></thead>
+              <tbody>
+                {rows.map(({ job, p }) => (
+                  <tr key={job._id}>
+                    <td style={td}>{job.jobTitle || "Untitled"}{p.gaps.length > 0 && <span title={p.gaps.join("\n")} style={{ marginLeft: 6, fontSize: 11, color: "#B45309" }}>⚠ missing numbers</span>}</td>
+                    <td style={{ ...td, color: C.textMuted, fontSize: 12 }}>{p.basis || "—"}</td>
+                    <td style={r}>{p.revenue === null ? "—" : fmt(p.revenue)}</td>
+                    <td style={r}>{fmt(p.cost)}</td>
+                    <td style={{ ...r, fontWeight: 700, color: p.margin === null ? C.text : p.margin < 0 ? "#DC2626" : C.green }}>{p.margin === null ? "—" : fmt(p.margin)}</td>
+                    <td style={r}>{p.marginPct === null || !isFinite(p.marginPct) ? "—" : Math.round(p.marginPct) + "%"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      {gapsTotal > 0 && <div style={{ fontSize: 11.5, color: "#92400E", marginTop: 8 }}>⚠ {gapsTotal} job{gapsTotal === 1 ? " has" : "s have"} costs with no price on them yet (a pay rate, a material cost, a trip cost or a fuel price), so the margin reads better than it is. Hover the warning, or open the job.</div>}
+    </div>
+  );
+}
+
 function BillingPage() {
   // Keyed to the data version, not []: correcting a material line has to show up
   // in the table and the totals it was corrected from, and this page doesn't
@@ -10108,6 +10603,8 @@ function BillingPage() {
         <StatCard label="Equipment Cost" value={fmt(totalEquipmentCost)} />
         <StatCard label="Materials Cost" value={fmt(totalMaterialsCost)} />
       </div>
+
+      <JobsProfitCard />
 
       <div style={{ ...card, marginBottom: 20 }}>
         <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Hours by task</h3>
@@ -10819,6 +11316,68 @@ function JobTasksCard() {
   );
 }
 
+// The job-costing questions, asked in two places with the same words: the
+// guided setup ("How you work") and Settings → Job costing. `value` holds the
+// three company keys; nothing here saves on its own.
+function JobCostingFields({ value, onChange }) {
+  const set = (k, v) => onChange({ ...value, [k]: v });
+  return (
+    <div>
+      <Field label="Payroll taxes & WCB on top of wages (%)">
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <input type="number" min="0" step="any" value={value.labourBurdenPct ?? ""} onChange={e => set("labourBurdenPct", e.target.value)} placeholder="e.g. 12" style={{ ...inputCls, width: 120 }} />
+          <span style={{ fontSize: 12.5, color: C.textMuted }}>CPP, EI, vacation pay, WCB — whatever an hour of wages really costs you beyond the wage. Leave blank for none.</span>
+        </div>
+      </Field>
+      <Checkbox checked={!!value.trackFuel} onChange={() => set("trackFuel", !value.trackFuel)}
+        label={<span>Track fuel — log fill-ups, and show what each machine burned on each job</span>} />
+      {value.trackFuel && (
+        <Field label="Price fuel on a job by" style={{ marginTop: 10, maxWidth: 360 }}>
+          <select value={value.fuelPriceBasis || "month"} onChange={e => set("fuelPriceBasis", e.target.value)} style={inputCls}>
+            {FUEL_BASES.map(([k, l]) => <option key={k} value={k}>{l}</option>)}
+          </select>
+        </Field>
+      )}
+    </div>
+  );
+}
+
+const costingFromCompany = c => ({
+  labourBurdenPct: c && c.labourBurdenPct !== undefined && c.labourBurdenPct !== null ? String(c.labourBurdenPct) : "",
+  trackFuel: !!(c && c.trackFuel),
+  fuelPriceBasis: (c && c.fuelPriceBasis) || "month",
+});
+const costingToCompany = v => ({
+  labourBurdenPct: String(v.labourBurdenPct ?? "").trim() === "" ? "" : Math.max(0, num(v.labourBurdenPct)),
+  trackFuel: !!v.trackFuel,
+  fuelPriceBasis: v.fuelPriceBasis || "month",
+});
+
+function JobCostingCard() {
+  const { company, updateCompany } = useCompany();
+  const [v, setV] = useState(() => costingFromCompany(company));
+  const [msg, setMsg] = useState("");
+  const dirty = JSON.stringify(costingToCompany(v)) !== JSON.stringify(costingToCompany(costingFromCompany(company)));
+  const save = async () => {
+    await updateCompany(costingToCompany(v));
+    setMsg("Job costing saved."); setTimeout(() => setMsg(""), 2500);
+  };
+  return (
+    <div style={{ ...card }}>
+      <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Job costing</h3>
+      <p style={{ color: C.textMuted, fontSize: 13, marginBottom: 14, lineHeight: 1.6 }}>
+        Every job shows what it has cost so far against what it's bringing in, before it's invoiced.
+        These two answers make that number honest.
+      </p>
+      <JobCostingFields value={v} onChange={setV} />
+      <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 12 }}>
+        <button type="button" onClick={save} disabled={!dirty} style={{ ...btnSecondary, opacity: dirty ? 1 : 0.5 }}>Save job costing</button>
+        {msg && <span style={{ fontSize: 12, color: C.green }}>{msg}</span>}
+      </div>
+    </div>
+  );
+}
+
 function SettingsPage() {
   const { company, updateCompany } = useCompany();
   const { user } = useAuth();
@@ -10977,6 +11536,7 @@ function SettingsPage() {
       <JobTasksCard />
       <PriceListCard />
       <QuoteCalcCard />
+      <JobCostingCard />
 
       <div style={{ ...card }}>
         <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>Shop location &amp; clock-in alert</h3>
@@ -11525,6 +12085,7 @@ function setupFormFromCompany(company) {
     terms,
     stages: (Array.isArray(company?.stages) && company.stages.length ? company.stages : preset.stages).slice(),
     modules: { ...modulesFromPreset(preset), ...(company?.modules || {}) },
+    costing: costingFromCompany(company),
   };
 }
 
@@ -11685,6 +12246,7 @@ function WorkspaceSetup({ mode = "onboarding", onDone }) {
       industryDetail: form.industryDetail.trim(),
       terms, stages,
       modules: form.modules,
+      ...costingToCompany(form.costing),
       setupComplete: true,
       setupSkipped: false,
       setupCompletedAt: new Date().toISOString(),
@@ -11834,6 +12396,15 @@ function WorkspaceSetup({ mode = "onboarding", onDone }) {
               Dashboard, {(form.terms.client.many || "Clients").toLowerCase()}, {(form.terms.job.many || "jobs").toLowerCase()},
               {" "}{(form.terms.quote.many || "quotes").toLowerCase()}, schedule, billing, team and settings always stay on.
             </p>
+          </div>
+
+          <div style={card}>
+            <h3 style={{ fontSize: 15, fontWeight: 700, marginBottom: 4 }}>What does your work really cost?</h3>
+            <p style={{ color: C.textMuted, fontSize: 13, marginBottom: 14 }}>
+              Every {(form.terms.job.one || "job").toLowerCase()} shows its cost so far against what it's bringing in, before you invoice it.
+              Two questions make that number honest. Skip them and change them any time in Settings → Job costing.
+            </p>
+            <JobCostingFields value={form.costing} onChange={v => set({ costing: v })} />
           </div>
         </div>
       )}
@@ -14771,7 +15342,15 @@ const emptyDraft = {
   equipmentUse: false, equipRows: [],
   materialsUse: false, materialRows: [],
 };
-const emptyLoadRow = () => ({ id: genId(), truck: "", yards: "", ticketNumber: "" });
+const emptyLoadRow = () => ({ id: genId(), kind: "haul", truck: "", yards: "", ticketNumber: "", moved: "" });
+// A truck trip is either a load hauled or a piece of equipment moved (a float
+// to the next site). Both are trips that cost the job trucking - see
+// jobProfit - but a move has no yards or scale ticket, so it asks what moved.
+// Rows from before this (no `kind`) are loads.
+const loadRowOk = r => !!(r.truck && (r.kind === "move" ? String(r.moved || "").trim() : (r.yards || r.ticketNumber)));
+const loadRowRecord = r => (r.kind === "move"
+  ? { truck: r.truck, yards: 0, ticketNumber: "", loadType: "Moving equipment", moved: String(r.moved || "").trim(), billable: false }
+  : { truck: r.truck, yards: num(r.yards), ticketNumber: r.ticketNumber });
 const emptyEquipRow = () => ({ id: genId(), equipment: "", hours: "" });
 const emptyMaterialRow = () => ({ id: genId(), item: "", qty: "", unit: "", price: "" });
 // How far (m) a dropped pin can be from a saved local site and still count as a match.
@@ -14831,6 +15410,7 @@ function MobileDailyLog() {
   const [siteSearching, setSiteSearching] = useState(false);
   const [siteResults, setSiteResults] = useState(null);
   const [editingEntry, setEditingEntry] = useState(null);
+  const [fuelOpen, setFuelOpen] = useState(false);
   const fileRef = useRef(null);
   // Persist the draft on every change so a tab switch (or reload) keeps it.
   useEffect(() => { storage.set(DL_DRAFT_KEY, JSON.stringify(draft)); }, [draft]);
@@ -14902,7 +15482,7 @@ function MobileDailyLog() {
 
   const save = () => {
     if (draft.maintenance && !draft.maintUnit.trim()) { setMsg("Pick or enter the equipment unit for the maintenance."); return; }
-    const validLoads = draft.hauling ? draft.loads.filter(r => r.truck && (r.yards || r.ticketNumber)) : [];
+    const validLoads = draft.hauling ? draft.loads.filter(loadRowOk) : [];
     const validEquip = draft.equipmentUse ? draft.equipRows.filter(r => r.equipment && num(r.hours) > 0) : [];
     const validMaterials = draft.materialsUse ? draft.materialRows.filter(r => String(r.item || "").trim() && num(r.qty) > 0) : [];
     if (!draft.job && !draftContract && !draft.work.trim() && !draft.maintenance && validLoads.length === 0 && validEquip.length === 0 && validMaterials.length === 0) { setMsg("Pick a job or describe the work first."); return; }
@@ -14935,7 +15515,7 @@ function MobileDailyLog() {
     validLoads.forEach(r => {
       db.create("loads", {
         employeeName: employee, entryDate: today(), jobId: draft.jobId, jobName: draft.job, contractId: draftContract ? draftContract._id : "", contractName: draftContract ? draftContract.contractName : "",
-        truck: r.truck, yards: num(r.yards), ticketNumber: r.ticketNumber,
+        ...loadRowRecord(r),
         source: "mobile-log",
       });
     });
@@ -15142,26 +15722,34 @@ function MobileDailyLog() {
             correct truck/yards/ticket combo shows up on the billing export. */}
         <label style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 14, fontSize: 14, fontWeight: 600, cursor: "pointer" }}>
           <input type="checkbox" checked={draft.hauling} onChange={e => { set("hauling", e.target.checked); if (e.target.checked && draft.loads.length === 0) set("loads", [emptyLoadRow()]); }} style={{ accentColor: C.secondary, width: 18, height: 18 }} />
-          🚛 I hauled loads today
+          🚛 I hauled loads or moved equipment
         </label>
         {draft.hauling && (
           <div style={{ background: C.surfaceAlt, borderRadius: 10, padding: 12, marginTop: 8 }}>
             {draft.loads.map((r, i) => (
               <div key={r.id} style={{ background: C.surface, border: "1px solid " + C.border, borderRadius: 8, padding: 10, marginBottom: 8 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <span style={{ fontSize: 11, fontWeight: 700, color: C.textMuted, textTransform: "uppercase" }}>Load {i + 1}</span>
+                  <span style={{ fontSize: 11, fontWeight: 700, color: C.textMuted, textTransform: "uppercase" }}>{r.kind === "move" ? "Move" : "Load"} {i + 1}</span>
                   {draft.loads.length > 1 && <button type="button" onClick={() => removeLoadRow(r.id)} style={{ background: "none", border: "none", color: C.textMuted, fontSize: 16, cursor: "pointer", lineHeight: 1 }}>×</button>}
                 </div>
+                <div style={{ marginTop: 6 }}><TripKindToggle value={r.kind} onChange={v => setLoadRow(r.id, "kind", v)} big /></div>
                 <label style={{ ...mLbl, marginTop: 4 }}>Truck</label>
                 <input list="dl-trucks" value={r.truck} onChange={e => setLoadRow(r.id, "truck", e.target.value)} placeholder="Pick or type a truck" style={mInput} />
-                <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
-                  <div style={{ flex: 1 }}><label style={mLbl}>Yards</label><input type="number" inputMode="decimal" value={r.yards} onChange={e => setLoadRow(r.id, "yards", e.target.value)} placeholder="0" style={mInput} /></div>
-                  <div style={{ flex: 1 }}><label style={mLbl}>Ticket #</label><input value={r.ticketNumber} onChange={e => setLoadRow(r.id, "ticketNumber", e.target.value)} placeholder="Scale ticket #" style={mInput} /></div>
-                </div>
+                {r.kind === "move" ? (
+                  <>
+                    <label style={mLbl}>What was moved</label>
+                    <input value={r.moved || ""} onChange={e => setLoadRow(r.id, "moved", e.target.value)} placeholder="e.g. Excavator to the next site" style={mInput} />
+                  </>
+                ) : (
+                  <div style={{ display: "flex", gap: 10, marginTop: 6 }}>
+                    <div style={{ flex: 1 }}><label style={mLbl}>Yards</label><input type="number" inputMode="decimal" value={r.yards} onChange={e => setLoadRow(r.id, "yards", e.target.value)} placeholder="0" style={mInput} /></div>
+                    <div style={{ flex: 1 }}><label style={mLbl}>Ticket #</label><input value={r.ticketNumber} onChange={e => setLoadRow(r.id, "ticketNumber", e.target.value)} placeholder="Scale ticket #" style={mInput} /></div>
+                  </div>
+                )}
               </div>
             ))}
             <datalist id="dl-trucks">{equipment.filter(eq => isTruckType(eq.equipmentType)).map(eq => <option key={eq._id} value={eq.equipmentName} />)}</datalist>
-            <button type="button" onClick={addLoadRow} style={{ ...btnOutline, width: "100%" }}>+ Add another load</button>
+            <button type="button" onClick={addLoadRow} style={{ ...btnOutline, width: "100%" }}>+ Add another trip</button>
           </div>
         )}
 
@@ -15176,6 +15764,22 @@ function MobileDailyLog() {
         {msg && <div style={{ textAlign: "center", color: msg.includes("✓") ? C.green : "#DC2626", fontSize: 13, marginTop: 12, fontWeight: 600 }}>{msg}</div>}
         <button type="button" onClick={save} style={{ ...mBtn, background: C.secondary, color: "#fff", marginTop: 14 }}>Save log</button>
       </div>
+
+      {/* Fuel fill-ups live beside the log, not inside it: a machine gets
+          filled at the yard tank, not on a job. Only when the company tracks fuel. */}
+      {WS.costing.trackFuel && (
+        <div style={mCard}>
+          <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, fontWeight: 600, cursor: "pointer" }}>
+            <input type="checkbox" checked={fuelOpen} onChange={e => setFuelOpen(e.target.checked)} style={{ accentColor: C.secondary, width: 18, height: 18 }} />
+            ⛽ I filled up a machine
+          </label>
+          {fuelOpen && (
+            <div style={{ background: C.surfaceAlt, borderRadius: 10, padding: 12, marginTop: 8 }}>
+              <FuelFillForm employeeName={employee} mobile queued />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* The same checklist as the job screen, on the screen where it gets
           filled in. Ticks appear as things are saved, so the blank box stops
